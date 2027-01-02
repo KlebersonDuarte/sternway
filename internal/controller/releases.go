@@ -36,6 +36,7 @@ const (
 	digestLabel     = "sternway/digest"
 
 	irreversibleAnnotation = "sternway.internal/irreversible"
+	recheckAnnotation      = "sternway.internal/recheck"
 )
 
 type EvidenceReader interface {
@@ -45,6 +46,7 @@ type EvidenceReader interface {
 type Repository interface {
 	Return(ctx context.Context, change gitops.Return) (string, error)
 	Find(ctx context.Context, file, check string) (string, error)
+	Image(ctx context.Context, file string) (string, error)
 }
 
 type Releases struct {
@@ -101,8 +103,11 @@ func (r *Releases) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Re
 	}
 
 	image := deployment.Spec.Template.Spec.Containers[0].Image
+	if err := r.confirmReturns(ctx, &policy, checks, now); err != nil {
+		return ctrl.Result{}, err
+	}
 	current := last(checks)
-	if current == nil || current.Spec.Image != image || cameBack(current, now) {
+	if current == nil || current.Spec.Image != image || r.mustCheckAgain(ctx, &policy, current) {
 		if err := r.stopReturning(ctx, &policy, current, now); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -158,6 +163,13 @@ func (r *Releases) open(ctx context.Context, policy *v1alpha1.ReleasePolicy, dep
 		startedAt = previous.Spec.StartedAt.Add(time.Second)
 	}
 	labels := deployment.Spec.Template.Labels
+	image := deployment.Spec.Template.Spec.Containers[0].Image
+	irreversible := deployment.Annotations[irreversibleAnnotation] == "true"
+	origin := returnOf(previous, image)
+	if previous != nil && previous.Spec.Image == image {
+		irreversible = irreversible || previous.Spec.Irreversible
+		origin = previous.Spec.ReturnOf
+	}
 	controlled := true
 	check := &v1alpha1.ReleaseCheck{
 		ObjectMeta: metav1.ObjectMeta{
@@ -171,13 +183,13 @@ func (r *Releases) open(ctx context.Context, policy *v1alpha1.ReleasePolicy, dep
 		Spec: v1alpha1.ReleaseCheckSpec{
 			Policy:     policy.Name,
 			Deployment: deployment.Name,
-			Image:      deployment.Spec.Template.Spec.Containers[0].Image,
+			Image:      image,
 			Version:    labels[versionLabel],
 			Digest:     labels[digestLabel],
 			StartedAt:  metav1.NewTime(startedAt),
 
-			Irreversible: deployment.Annotations[irreversibleAnnotation] == "true",
-			ReturnOf:     returnOf(previous, deployment.Spec.Template.Spec.Containers[0].Image),
+			Irreversible: irreversible,
+			ReturnOf:     origin,
 		},
 	}
 	if err := r.Create(ctx, check); err != nil {
@@ -190,6 +202,9 @@ func (r *Releases) open(ctx context.Context, policy *v1alpha1.ReleasePolicy, dep
 func (r *Releases) forgetOld(ctx context.Context, checks []v1alpha1.ReleaseCheck) error {
 	approved, returnsTo := lastApproved(checks), destination(checks)
 	kept := []int{approved, returnsTo, failureAfter(checks, approved)}
+	if approved >= 0 {
+		kept = append(kept, approved+1)
+	}
 	for i := range len(checks) - checksKept {
 		changedDatabase := checks[i].Spec.Irreversible && i > returnsTo
 		if changedDatabase || slices.Contains(kept, i) {
@@ -266,11 +281,15 @@ func (r *Releases) record(ctx context.Context, check *v1alpha1.ReleaseCheck, dec
 func question(policy *v1alpha1.ReleasePolicy, checks []v1alpha1.ReleaseCheck, state verdict.State, now time.Time) evidence.Question {
 	names := policy.Spec.Measurements
 	sinceStart, sinceLast := state.Windows(now)
+	sinceWarm := state.SinceWarm(now, limitsOf(policy).WarmUp)
 	question := evidence.Question{
 		Names:      evidence.Names{Requests: names.Requests, StatusLabel: names.StatusLabel, Duration: names.Duration},
 		Version:    versionOf(last(checks)),
 		SinceStart: sinceStart,
 		SinceLast:  sinceLast,
+		SinceWarm:  sinceWarm,
+		SinceBad:   state.SinceBad(now),
+		Enough:     limitsOf(policy).MinimumRequests,
 	}
 	if approved := lastApproved(checks); approved >= 0 {
 		version := versionOf(&checks[approved])

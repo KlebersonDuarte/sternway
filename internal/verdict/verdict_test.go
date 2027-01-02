@@ -54,11 +54,16 @@ func requests(quantity float64) func(*Reading) {
 }
 func restarts(quantity int) func(*Reading) { return func(r *Reading) { r.Copies.Restarts = quantity } }
 func notReadyYet(r *Reading)               { r.Copies.Ready = false }
-func imageMissing(r *Reading)              { r.Copies.Ready, r.Copies.ImageNotDownloaded = false, true }
-func noRoom(r *Reading)                    { r.Copies.Ready, r.Copies.NoRoom = false, true }
-func nothingBefore(r *Reading)             { r.Evidence.Before = nil }
-func blind(r *Reading)                     { r.Evidence = nil }
-func dependencyStopped(r *Reading)         { r.Dependency.Available = false }
+func imageMissing(r *Reading)              { r.Copies.Ready, r.Copies.ImageMissing = false, true }
+func imagePending(r *Reading)              { r.Copies.Ready, r.Copies.ImagePending = false, true }
+func withWarmUp(r *Reading)                { r.Evidence.WithWarmUp = true }
+func lastTry(at time.Duration) func(*Reading) {
+	return func(r *Reading) { r.Copies.Ready, r.Copies.BackingOff, r.Copies.LastStart = false, true, start.Add(at) }
+}
+func noRoom(r *Reading)            { r.Copies.Ready, r.Copies.NoRoom = false, true }
+func nothingBefore(r *Reading)     { r.Evidence.Before = nil }
+func blind(r *Reading)             { r.Evidence = nil }
+func dependencyStopped(r *Reading) { r.Dependency.Available = false }
 func dependencySince(at time.Duration) func(*Reading) {
 	return func(r *Reading) { r.Dependency.Since = start.Add(at) }
 }
@@ -149,6 +154,30 @@ func TestVerdicts(t *testing.T) {
 			repeat(with(notReadyYet, blind), 20), Rejected, CopiesNotReady, 3 * time.Minute},
 		"image that does not exist": {
 			repeat(with(imageMissing, blind), 20), Rejected, ImageNotDownloaded, 3 * time.Minute},
+		"image that did not arrive is not its fault": {
+			repeat(with(imagePending, blind), 20), Held, ImagePending, 3 * time.Minute},
+		"image that the registry denied once does not exist": {
+			sequence(repeat(with(imageMissing, blind), 1), repeat(with(imagePending, blind), 20)), Rejected, ImageNotDownloaded, 3 * time.Minute},
+		"image that arrives late is measured": {
+			sequence(repeat(with(imagePending, blind), 11), repeat(good(), 20)), Passed, Healthy, 285 * time.Second},
+		"no attempt to start since the window opened": {
+			repeat(with(lastTry(-time.Minute), blind), 40), Held, NotStable, 9 * time.Minute},
+		"one attempt after a long wait is enough to recover": {
+			sequence(repeat(with(lastTry(-time.Minute), blind), 20), repeat(with(notReadyYet, blind), 2), repeat(good(), 20)), Passed, Healthy, 450 * time.Second},
+		"attempts that fail in the window are its fault": {
+			repeat(with(lastTry(time.Second), blind), 20), Rejected, CopiesNotReady, 3 * time.Minute},
+		"bad and good in turns is never approved": {
+			inTurns(with(errorPercent(100)), good(), 30), Held, Intermittent, 2*time.Minute + interval},
+		"errors much worse than before are its fault": {
+			repeat(with(errorPercent(100), errorPercentBefore(6)), 5), Rejected, TooManyErrors, 15 * time.Second},
+		"slowness much worse than before is its fault": {
+			repeat(with(time95(30*time.Second), time95Before(501*time.Millisecond)), 9), Rejected, TooSlow, time.Minute},
+		"a failure that started just before is not its fault": {
+			repeat(with(errorPercent(100), errorPercentBefore(66)), 5), Held, ExistedBefore, 15 * time.Second},
+		"the slow start of few requests does not count": {
+			repeat(with(time95(900*time.Millisecond), withWarmUp), 20), Passed, Healthy, 2 * time.Minute},
+		"dependency that stops and returns without end": {
+			inGroups(repeat(good(), 7), repeat(with(dependencyStopped), 1), 20), Held, DependencyUnavailable, 17*time.Minute + 3*interval},
 		"not ready for a moment, late, is forgiven": {
 			sequence(repeat(with(notReadyYet), 10), repeat(good(), 5), repeat(with(notReadyYet), 1), repeat(good(), 20)), Passed, Healthy, 6 * time.Minute},
 		"ready and not ready without end is held": {
@@ -182,6 +211,18 @@ func TestVerdicts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func inTurns(first, second Reading, quantity int) []Reading {
+	return inGroups([]Reading{first}, []Reading{second}, quantity)
+}
+
+func inGroups(first, second []Reading, times int) []Reading {
+	var all []Reading
+	for range times {
+		all = sequence(all, first, second)
+	}
+	return all
 }
 
 func alternating(quantity int) []Reading {
@@ -241,6 +282,57 @@ func TestWindowsNeverUseTheSameRequestsTwice(t *testing.T) {
 	}
 	if sinceStart, sinceLast = Start(start).Windows(start); sinceStart != shortestWindow || sinceLast != shortestWindow {
 		t.Fatalf("at the first reading got %s and %s", sinceStart, sinceLast)
+	}
+}
+
+func TestTheWarmUpIsNotInTheWindowOfTheTimes(t *testing.T) {
+	ready := State{WindowStart: start, ReadySince: start.Add(time.Minute), LastReading: start.Add(3 * time.Minute)}
+	notReady := State{WindowStart: start, LastReading: start.Add(3 * time.Minute)}
+	tests := []struct {
+		state State
+		after time.Duration
+		want  time.Duration
+	}{
+		{ready, 195 * time.Second, 105 * time.Second},
+		{State{ReadySince: start, LastReading: start}, 40 * time.Second, 0},
+		{ready, 8 * time.Hour, 0},
+		{notReady, 195 * time.Second, 0},
+	}
+	for _, test := range tests {
+		if got := test.state.SinceWarm(start.Add(test.after), limits.WarmUp); got != test.want {
+			t.Errorf("after %s got %s, want %s", test.after, got, test.want)
+		}
+	}
+}
+
+func measuredIn(window time.Duration) func(*Reading) {
+	return func(r *Reading) { r.Evidence.Window = window }
+}
+
+func TestTheSameBadRequestsNeverCountTwice(t *testing.T) {
+	sinceStart := func(after time.Duration) Reading { return at(with(errorPercent(10), measuredIn(after)), after) }
+	var overlapping []Reading
+	for after := interval; after <= 10*time.Minute; after += interval {
+		overlapping = append(overlapping, sinceStart(after))
+	}
+	if decision, after := run(t, overlapping); decision.Verdict != Held || decision.Reason != NotEnoughRequests || after != interval+limits.EvidenceWithin {
+		t.Fatalf("got %s %s after %s", decision.Verdict, decision.Reason, after)
+	}
+	separate := []Reading{sinceStart(interval), sinceStart(2 * interval), at(with(errorPercent(10), measuredIn(2*interval)), 3*interval)}
+	if decision, _ := run(t, separate); decision.Reason != TooManyErrors {
+		t.Fatalf("got %s %s", decision.Verdict, decision.Reason)
+	}
+}
+
+func TestACleanReadingWithTheSameRequestsDoesNotForget(t *testing.T) {
+	bad := at(with(errorPercent(10), measuredIn(interval)), interval)
+	sameRequests := at(with(measuredIn(2*interval)), 2*interval)
+	if decision, _ := run(t, []Reading{bad, sameRequests, at(with(errorPercent(10), measuredIn(interval)), 3*interval)}); decision.Reason != TooManyErrors {
+		t.Fatalf("got %s %s", decision.Verdict, decision.Reason)
+	}
+	otherRequests := at(with(measuredIn(interval)), 2*interval)
+	if decision, _ := run(t, []Reading{bad, otherRequests, at(with(errorPercent(10), measuredIn(interval)), 3*interval)}); decision.Verdict != Observing {
+		t.Fatalf("got %s %s", decision.Verdict, decision.Reason)
 	}
 }
 

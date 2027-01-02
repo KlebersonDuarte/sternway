@@ -197,7 +197,7 @@ robot_can_write() {
 }
 
 protect_branch() {
-  local rule='{"rule_name":"main","enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":["operator"],"unprotected_file_patterns":"environments/**"}'
+  local rule='{"rule_name":"main","enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":["operator"],"enable_merge_whitelist":true,"merge_whitelist_usernames":["operator"],"unprotected_file_patterns":"environments/**"}'
   local rules="$gitea_api/repos/$repository/branch_protections"
   gitea_curl -X PATCH -H 'Content-Type: application/json' -d "$rule" "$rules/main" >/dev/null 2>&1 ||
     gitea_curl -X POST -H 'Content-Type: application/json' -d "$rule" "$rules" >/dev/null
@@ -253,17 +253,32 @@ load_sternway() {
   docker image rm "$image" >/dev/null
 }
 
+readonly irreversible_key="^[\"']?irreversible[\"']?[[:space:]]*:"
+
+image_in_file() { sed -nE "s/^image:[[:space:]]*[\"']?([^[:space:]\"'#]+).*$/\1/p" "$1"; }
+
+mark_in_file() {
+  local mark
+  grep -qE "$irreversible_key" "$1" || return 0
+  mark=$(sed -nE "s/${irreversible_key}[[:space:]]*([^[:space:]#]*).*$/\1/p" "$1" | tail -n 1)
+  [ "${mark,,}" = false ] || echo true
+}
+
 set_image() {
   local file=$1 image=$2 irreversible=$3
-  sed -i -e '/^irreversible: /d' -e "s|^image: .*|image: $image|" "$file"
-  [ "$irreversible" != true ] || sed -i '/^image: /a irreversible: true' "$file"
+  sed -i -E -e "/$irreversible_key/d" -e "s|^image:.*|image: $image|" "$file"
+  [ "$irreversible" != true ] || sed -i '/^image:/a irreversible: true' "$file"
 }
 
 update_environments() {
   local copy=$1 file published irreversible
   while read -r file; do
-    published=$(sed -n 's/^image: //p' "$copy/$file" 2>/dev/null || true)
-    irreversible=$(sed -n 's/^irreversible: //p' "$copy/$file" 2>/dev/null || true)
+    published="" irreversible=""
+    if grep -qE "^[\"']?image[\"']?[[:space:]]*:" "$copy/$file" 2>/dev/null; then
+      published=$(image_in_file "$copy/$file")
+      irreversible=$(mark_in_file "$copy/$file")
+      [ -n "$published" ] || fail "the image in $file was not understood in Git, so nothing was changed."
+    fi
     install -Dm644 "$work/$file" "$copy/$file"
     [ -z "$published" ] || set_image "$copy/$file" "$published" "$irreversible"
   done < <(cd "$work" && find environments -type f)
@@ -400,7 +415,7 @@ change_image_in_git() {
   copy=$(mktemp -d)
   copy_repository "$copy"
   file="$copy/environments/local/$application.yaml"
-  grep -q '^image: ' "$file" 2>/dev/null || fail "the application $application does not have an image in environments/local."
+  grep -q '^image:' "$file" 2>/dev/null || fail "the application $application does not have an image in environments/local."
   set_image "$file" "$image" "$irreversible"
   git -C "$copy" add -A
   if git -C "$copy" diff --cached --quiet; then
@@ -432,7 +447,7 @@ recheck() {
     [.items[] | select(.spec.deployment == $application)] | sort_by(.spec.startedAt) | last // empty
       | select(.status.verdict == "Held") | "\(.metadata.namespace) \(.metadata.name)"')
   [ -n "$check" ] || fail "the last check of '$application' is not held, so there is nothing to check again."
-  k -n "${check% *}" delete releasecheck "${check#* }" >/dev/null
+  k -n "${check% *}" annotate releasecheck "${check#* }" "sternway.internal/recheck=$(date -u +%FT%TZ)" --overwrite >/dev/null
   say "The version of $application will be checked again in at most one minute"
 }
 

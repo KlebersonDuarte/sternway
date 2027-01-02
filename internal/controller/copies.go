@@ -15,7 +15,11 @@ import (
 
 const longestDetail = 300
 
-var imageReasons = []string{"ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull", "ImageInspectError", "RegistryUnavailable"}
+var (
+	imageReasons  = []string{"ContainerCreating", "ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull", "ImageInspectError", "RegistryUnavailable"}
+	imageDenials  = []string{"not found", "manifest unknown", "name unknown"}
+	crashLoopWait = "CrashLoopBackOff"
+)
 
 func (r *Releases) copies(ctx context.Context, deployment *appsv1.Deployment) (verdict.Copies, error) {
 	pods, err := r.pods(ctx, deployment.Namespace, deployment.Spec.Selector)
@@ -28,6 +32,7 @@ func (r *Releases) copies(ctx context.Context, deployment *appsv1.Deployment) (v
 	})
 
 	copies := verdict.Copies{Ready: replaced(deployment)}
+	waitsForImage := false
 	for _, pod := range pods {
 		for _, condition := range pod.Status.Conditions {
 			if condition.Type == corev1.PodScheduled && condition.Status == corev1.ConditionFalse {
@@ -35,18 +40,52 @@ func (r *Releases) copies(ctx context.Context, deployment *appsv1.Deployment) (v
 				copies.Detail = condition.Message
 			}
 		}
+		waitsForImage = waitsForImage || firstStepWaits(pod)
 		for _, container := range slices.Concat(pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses) {
 			copies.Restarts = max(copies.Restarts, int(container.RestartCount))
-			if waiting := container.State.Waiting; waiting != nil && slices.Contains(imageReasons, waiting.Reason) {
-				copies.ImageNotDownloaded = true
+			if started := lastStart(container); started.After(copies.LastStart) {
+				copies.LastStart = started
+			}
+			if waiting := container.State.Waiting; waiting != nil {
+				waitsForImage = waitsForImage || slices.Contains(imageReasons, waiting.Reason)
+				copies.ImageMissing = copies.ImageMissing || imageDoesNotExist(waiting)
+				copies.BackingOff = copies.BackingOff || waiting.Reason == crashLoopWait
 			}
 			if problem := problemOf(container); problem != "" {
 				copies.Detail = problem
 			}
 		}
 	}
+	copies.ImagePending = waitsForImage && copies.LastStart.IsZero()
 	copies.Detail = shorten(copies.Detail)
 	return copies, nil
+}
+
+// firstStepWaits is true while nothing of the pod ran: with init containers, a download appears as PodInitializing.
+func firstStepWaits(pod corev1.Pod) bool {
+	steps := pod.Status.InitContainerStatuses
+	return len(steps) > 0 && steps[0].State.Waiting != nil && steps[0].State.Waiting.Reason == "PodInitializing"
+}
+
+func imageDoesNotExist(waiting *corev1.ContainerStateWaiting) bool {
+	if waiting.Reason == "InvalidImageName" {
+		return true
+	}
+	message := strings.ToLower(waiting.Message)
+	return slices.Contains(imageReasons, waiting.Reason) && slices.ContainsFunc(imageDenials, func(denial string) bool { return strings.Contains(message, denial) })
+}
+
+func lastStart(container corev1.ContainerStatus) time.Time {
+	var last time.Time
+	for _, state := range []corev1.ContainerState{container.State, container.LastTerminationState} {
+		if state.Running != nil && state.Running.StartedAt.After(last) {
+			last = state.Running.StartedAt.Time
+		}
+		if state.Terminated != nil && state.Terminated.StartedAt.After(last) {
+			last = state.Terminated.StartedAt.Time
+		}
+	}
+	return last
 }
 
 func replaced(deployment *appsv1.Deployment) bool {

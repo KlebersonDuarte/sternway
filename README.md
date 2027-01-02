@@ -81,8 +81,8 @@ flowchart LR
 | Verdict | When, with the default limits |
 |---|---|
 | `Passed` | 2 minutes ready, with 50 requests or more and no reason to reject |
-| `Rejected` | Two readings in a row with more than 5% of errors, or with 95% of the requests above 500 ms. Also when a copy restarts twice or is not ready in 3 minutes |
-| `Held` | It cannot be blamed or there is no evidence: the database is down, Prometheus does not answer, few requests arrived, the cluster has no room, or the last approved version already had the problem |
+| `Rejected` | Two readings in a row, of different requests, with more than 5% of errors, or with 95% of the requests above 500 ms. Also when a copy restarts twice or is not ready in 3 minutes |
+| `Held` | It cannot be blamed or there is no evidence: the database is down, Prometheus does not answer, few requests arrived, the cluster has no room, the registry does not answer, it fails and recovers, or the last approved version already had a problem of the same size |
 | `RolledBack` | It was rejected, and the commit that undoes it is in Git |
 | `Superseded` | A newer version arrived first |
 
@@ -101,11 +101,13 @@ Release-Check: appointments/appointments-20270101-120000
 - It changes only the line `image:`, and only if Git still asks for the bad version. Other changes made at the same moment stay, and a version published by a person wins.
 - The last line identifies the check. If the controller stops between the commit and the record, it finds the commit and does not repeat it.
 - It goes to the last **approved** version, skipping the ones that were never approved or that failed later.
+- Before the commit it reads the history of the file, back to that version. If one of the versions in between changed the database, it stops, even when the controller was off and never saw it.
 - If Git is down, the verdict is already recorded and the commit waits for it.
+- If the cluster is late to receive the commit, it waits. The same version is checked again only when Git asks for it again.
 
-It stops and calls a person (`Held`) when there is no approved version, when the version that returned is also bad, when Git refuses, or when a version was published with `--irreversible`, because the old code may not understand the new data. An application without `rollback` in its settings receives only the verdict.
+It stops and calls a person (`Held`) when there is no approved version, when the version that returned is also bad, when Git refuses, or when a version was published with `--irreversible`, because the old code may not understand the new data. `recheck` measures a held version again and keeps its history. An application without `rollback` in its settings receives only the verdict.
 
-**The robot has little power.** Its user in Git is not an administrator, and the branch is protected: it writes in `environments/` and nowhere else. Its token is created by `up` and is not in Git or in the Terraform state.
+**The robot has little power.** Its user in Git is not an administrator, and the branch is protected: it writes in `environments/` and nowhere else, and it cannot merge a pull request. Its token is created by `up` and is not in Git or in the Terraform state.
 
 **Prometheus sees little.** Its permission is to list the copies in the declared namespaces. It has no public address, and only Grafana and the controller reach it. Grafana has no users, so there is no password and nothing to change by hand.
 
@@ -122,7 +124,7 @@ It stops and calls a person (`Held`) when there is no approved version, when the
 docker compose run --rm checks
 ```
 
-Shell, Terraform, charts, manifests and every refusal of the command, with a false Docker. The Go tests run with `docker build --target tests -t sternway-tests . && docker run --rm sternway-tests`. CI also creates the whole platform from zero, creates it again to prove that nothing changes, and runs `verify`, which puts a broken version beside the good one to prove that their errors do not mix, books an appointment and restarts the database and the API. Then it exchanges versions while requests arrive and none can fail ([`tests/publication.sh`](tests/publication.sh)). Two jobs test the decisions ([`toolbox/releases.sh`](toolbox/releases.sh)). One publishes versions that are broken, slow, falling, never ready, without a database and without an image, stops Git in the middle of a return, and compares Git, Argo CD and the cluster after each one. The other stops the database, Prometheus and the requests, hangs the database, takes away the permission of the robot, and no commit can appear without proof. Another stops the command in the middle, removes the cluster from outside and turns it off, and `up` has to recover each time ([`tests/interruptions.sh`](tests/interruptions.sh)).
+Shell, Terraform, charts, manifests and every refusal of the command, with a false Docker. The Go tests run with `docker build --target tests -t sternway-tests . && docker run --rm sternway-tests`. CI also creates the whole platform from zero, creates it again to prove that nothing changes, and runs `verify`, which puts a broken version beside the good one to prove that their errors do not mix, books an appointment and restarts the database and the API. Then it exchanges versions while requests arrive and none can fail ([`tests/publication.sh`](tests/publication.sh)). Two jobs test the decisions ([`toolbox/releases.sh`](toolbox/releases.sh)). One publishes versions that are broken, slow, falling, never ready, without a database and without an image, stops Git in the middle of a return, and compares Git, Argo CD and the cluster after each one. The other stops the database, Prometheus and the requests, hangs the database, publishes an image from a registry that does not answer, takes away the permission of the robot, and no commit can appear without proof. Another stops the command in the middle, removes the cluster from outside and turns it off, and `up` has to recover each time ([`tests/interruptions.sh`](tests/interruptions.sh)).
 
 ## Versions
 

@@ -264,7 +264,7 @@ publish() {
   functions='require_running() { :; }; k() { echo "k $*" >>"$CALLS"; [ "$1" != get ] || echo "$FAKE_CHECKS"; }'
   FAKE_CHECKS=${checks/VERDICT/Held} with_functions "$functions; recheck shop"
   [ "$status" -eq 0 ]
-  grep -q "k -n shops delete releasecheck shop-2" "$CALLS"
+  grep -q "k -n shops annotate releasecheck shop-2 sternway.internal/recheck=20" "$CALLS"
   : >"$CALLS"
   for verdict in Passed Observing; do
     FAKE_CHECKS=${checks/VERDICT/$verdict} with_functions "$functions; recheck shop"
@@ -272,7 +272,45 @@ publish() {
   done
   FAKE_CHECKS=$checks with_functions "$functions; recheck other"
   [ "$status" -eq 1 ]
-  ! grep -q delete "$CALLS"
+  ! grep -qE "delete|annotate" "$CALLS"
+}
+
+write_by_hand_and_update() {
+  BY_HAND=$1 with_functions '
+    copy=$(mktemp -d)
+    copy_repository "$copy"
+    printf "%s\n" "$BY_HAND" >"$copy/environments/local/shop.yaml"
+    git -C "$copy" add -A
+    commit_and_push "$copy" "test: by hand"
+    push_platform update'
+}
+
+@test "a mark written by hand in Git is understood and stays" {
+  with_git_server
+  second="example.com/shop:1.1.0@sha256:$(printf '%064d' 2)"
+  with_functions 'push_platform initial'
+  for mark in "irreversible: true  # new column" $'irreversible: true\r' "irreversible:  true" "irreversible: True" '"irreversible": true' "irreversible: yes"; do
+    write_by_hand_and_update "image: $second"$'\n'"$mark"
+    [ "$status" -eq 0 ]
+    [[ "$(in_git environments/local/shop.yaml)" == "image: $second"$'\n'"irreversible: true"$'\n'"replicas: 2" ]]
+  done
+}
+
+@test "an image written by hand in Git is understood, or nothing changes" {
+  with_git_server
+  second="example.com/shop:1.1.0@sha256:$(printf '%064d' 2)"
+  with_functions 'push_platform initial'
+  for content in "image: \"$second\"" "image: '$second'" "image:   $second" "image: $second"$'\r' "image: $second # new"$'\n'"irreversible: false"; do
+    write_by_hand_and_update "$content"
+    [ "$status" -eq 0 ]
+    [[ "$(in_git environments/local/shop.yaml)" == "image: $second"$'\n'"replicas: 2" ]]
+  done
+  for content in "image:"$'\n'"  $second" "\"image\": $second"$'\n'"irreversible: true" "image : $second"$'\n'"irreversible: true"; do
+    write_by_hand_and_update "$content"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"was not understood"* ]]
+    [[ "$(in_git environments/local/shop.yaml)" == "$content" ]]
+  done
 }
 
 @test "the mark of a version that changed the database follows the version" {
@@ -350,6 +388,7 @@ robot_functions='
   [ "$status" -eq 0 ]
   grep -q "admin/users" "$CALLS"
   grep -qx "token fresh" "$CALLS"
+  grep "branch_protections" "$CALLS" | grep -q '"enable_merge_whitelist":true,"merge_whitelist_usernames":\["operator"\]'
   [[ "$output" != *fresh* ]]
   : >"$CALLS"
   FAKE_ROBOT=yes FAKE_TOKEN=good with_functions "$robot_functions; ensure_robot"

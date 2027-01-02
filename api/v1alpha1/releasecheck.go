@@ -46,6 +46,8 @@ type Rollback struct {
 	// +optional
 	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
 	// +optional
+	RefusedSince *metav1.Time `json:"refusedSince,omitempty"`
+	// +optional
 	Commit string `json:"commit,omitempty"`
 	// +optional
 	Problem string `json:"problem,omitempty"`
@@ -72,11 +74,21 @@ type Progress struct {
 	// +optional
 	DependencyMissingSince *metav1.Time `json:"dependencyMissingSince,omitempty"`
 	// +optional
+	DependencyFirstMissing *metav1.Time `json:"dependencyFirstMissing,omitempty"`
+	// +optional
+	ImageMissing bool `json:"imageMissing,omitempty"`
+	// +optional
 	RestartsBefore int32 `json:"restartsBefore,omitempty"`
 	// +optional
 	ErrorReadings int32 `json:"errorReadings,omitempty"`
 	// +optional
 	SlowReadings int32 `json:"slowReadings,omitempty"`
+	// +optional
+	Readings int32 `json:"readings,omitempty"`
+	// +optional
+	BadReadings int32 `json:"badReadings,omitempty"`
+	// +optional
+	LastBadReading *metav1.Time `json:"lastBadReading,omitempty"`
 }
 
 // +kubebuilder:object:root=true

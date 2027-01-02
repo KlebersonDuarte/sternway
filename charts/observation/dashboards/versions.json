@@ -677,6 +677,14 @@
                       "ReturnRefused": {
                         "text": "Git refused the return",
                         "index": 19
+                      },
+                      "ImagePending": {
+                        "text": "The image did not arrive",
+                        "index": 20
+                      },
+                      "Intermittent": {
+                        "text": "It fails and recovers",
+                        "index": 21
                       }
                     }
                   }

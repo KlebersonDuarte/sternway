@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -279,6 +280,27 @@ func TestARestartContinuesFromTheRecordedTime(t *testing.T) {
 	}
 }
 
+func TestEveryPartOfTheStateSurvivesARestart(t *testing.T) {
+	var state verdict.State
+	fields := reflect.ValueOf(&state).Elem()
+	for i := range fields.NumField() {
+		switch field := fields.Field(i); field.Interface().(type) {
+		case time.Time:
+			field.Set(reflect.ValueOf(noon.Add(time.Duration(i) * time.Minute)))
+		case int:
+			field.SetInt(int64(i + 1))
+		case bool:
+			field.SetBool(true)
+		default:
+			t.Fatalf("%s has a type that this test does not know", fields.Type().Field(i).Name)
+		}
+	}
+	check := &v1alpha1.ReleaseCheck{Status: v1alpha1.ReleaseCheckStatus{Progress: progressOf(state)}}
+	if restored := stateOf(check, noon); restored != state {
+		t.Fatalf("got %+v, want %+v", restored, state)
+	}
+}
+
 func TestACheckWithoutStatusContinues(t *testing.T) {
 	w := newWorld(t)
 	w.reconcile()
@@ -316,6 +338,18 @@ func TestTheComparisonIsWithTheLastApprovedVersion(t *testing.T) {
 	question := w.numbers.questions[len(w.numbers.questions)-1]
 	if question.Version.Version != "3.0.0" || question.Approved.Version != "1.0.0" || !question.ApprovedEnd.Equal(w.checks()[1].Spec.StartedAt.Time) {
 		t.Fatalf("%+v %+v", question, question.Approved)
+	}
+}
+
+func TestTheLastBadReadingReachesPrometheus(t *testing.T) {
+	w := newWorld(t)
+	w.numbers.errorPercent = 38
+	w.reconcile()
+	w.now = w.now.Add(betweenReadings)
+	w.restart()
+	w.reconcile()
+	if questions := w.numbers.questions; questions[0].SinceBad != 0 || questions[1].SinceBad != betweenReadings || questions[1].Enough != 50 {
+		t.Fatalf("%+v", questions)
 	}
 }
 
@@ -370,6 +404,24 @@ func TestProblemsOfTheCopiesAreExplained(t *testing.T) {
 		reason  string
 		detail  string
 	}{
+		"registry that does not answer": {corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: waiting("ErrImagePull", "dial tcp: lookup ghcr.io: no such host")}}},
+			"Held", "ImagePending", "no such host"},
+		"disk without room for the image": {corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: waiting("ImagePullBackOff", "no space left on device")}}},
+			"Held", "ImagePending", "no space left on device"},
+		"registry that refuses for some time": {corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: waiting("ErrImagePull", "429 Too Many Requests")}}},
+			"Held", "ImagePending", "429"},
+		"image that is still arriving": {corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: waiting("ContainerCreating", "")}}},
+			"Held", "ImagePending", "No copy started"},
+		"image that is still arriving, with a step before": {corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "prepare", State: waiting("PodInitializing", "")}}, ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: waiting("PodInitializing", "")}}},
+			"Held", "ImagePending", "No copy started"},
+		"step before with a wrong setting": {corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "prepare", State: waiting("CreateContainerConfigError", "secret not found")}}, ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: waiting("PodInitializing", "")}}},
+			"Rejected", "CopiesNotReady", "CreateContainerConfigError"},
+		"step before that never ends": {corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "prepare", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(noon)}}}}, ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: waiting("PodInitializing", "")}}},
+			"Rejected", "CopiesNotReady", "not ready in 3m0s"},
+		"image with an invalid name": {corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: waiting("InvalidImageName", "")}}},
+			"Rejected", "ImageNotDownloaded", "InvalidImageName"},
+		"copy that runs and is never ready": {corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(noon)}}}, {Name: "other", State: waiting("ContainerCreating", "")}}},
+			"Rejected", "CopiesNotReady", "not ready in 3m0s"},
 		"image that does not exist": {corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "prepare", State: waiting("ImagePullBackOff", "not found")}}},
 			"Rejected", "ImageNotDownloaded", "Container prepare: ImagePullBackOff not found."},
 		"crash in a loop": {corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "web", RestartCount: 4, State: waiting("CrashLoopBackOff", ""), LastTerminationState: crashed}}},
@@ -425,7 +477,7 @@ func TestHistoryKeepsTheLastChecksAndTheApprovedOne(t *testing.T) {
 		w.pass(30 * time.Second)
 	}
 	checks := w.checks()
-	if len(checks) != checksKept+1 || checks[0].Spec.Version != "1.0.0" || last(checks).Spec.Version != "2.29.0" {
+	if len(checks) != checksKept+2 || checks[0].Spec.Version != "1.0.0" || checks[1].Spec.Version != "2.0.0" || last(checks).Spec.Version != "2.29.0" {
 		t.Fatalf("%d checks: %s", len(checks), w.history())
 	}
 }

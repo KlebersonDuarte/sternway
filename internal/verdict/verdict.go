@@ -27,6 +27,8 @@ const (
 	CopiesRestart         Reason = "CopiesRestart"
 	CopiesNotReady        Reason = "CopiesNotReady"
 	ImageNotDownloaded    Reason = "ImageNotDownloaded"
+	ImagePending          Reason = "ImagePending"
+	Intermittent          Reason = "Intermittent"
 	NotStable             Reason = "NotStable"
 	NoRoom                Reason = "NoRoom"
 	DependencyUnavailable Reason = "DependencyUnavailable"
@@ -43,6 +45,8 @@ const (
 
 const (
 	repetitions     = 2
+	forgiven        = 2
+	comparable      = 2
 	patience        = 3
 	shortestWindow  = 15 * time.Second
 	longestInterval = time.Minute
@@ -67,14 +71,25 @@ type Evidence struct {
 	Requests float64
 	Now      Measurement
 	Before   *Measurement
+	// Window is how long before the reading Now started to be measured.
+	Window time.Duration
+	// WithWarmUp is true when few recent requests made Now include the first ones, which are slower.
+	WithWarmUp bool
+	// WholeErrorPercent goes back to the warm-up, and is only measured when few requests made Window longer.
+	WholeErrorPercent float64
 }
 
 type Copies struct {
-	Ready              bool
-	Restarts           int
-	ImageNotDownloaded bool
-	NoRoom             bool
-	Detail             string
+	Ready    bool
+	Restarts int
+	// ImageMissing is true only when the registry said that the image does not exist.
+	ImageMissing bool
+	// ImagePending is true when no copy started because its image did not arrive.
+	ImagePending bool
+	NoRoom       bool
+	BackingOff   bool
+	LastStart    time.Time
+	Detail       string
 }
 
 type Dependency struct {
@@ -96,9 +111,14 @@ type State struct {
 	LastReading            time.Time
 	LastEvidence           time.Time
 	DependencyMissingSince time.Time
+	DependencyFirstMissing time.Time
+	ImageMissing           bool
 	RestartsBefore         int
 	ErrorReadings          int
 	SlowReadings           int
+	Readings               int
+	BadReadings            int
+	LastBadReading         time.Time
 }
 
 type Decision struct {
@@ -126,6 +146,25 @@ func (s State) Windows(at time.Time) (sinceStart, sinceLastReading time.Duration
 	return max(at.Sub(s.WindowStart), shortestWindow), min(max(at.Sub(last), shortestWindow), longestInterval)
 }
 
+// SinceWarm answers zero while the copies are still warming up.
+func (s State) SinceWarm(at time.Time, warmUp time.Duration) time.Duration {
+	if s.Interrupted(at) || s.ReadySince.IsZero() {
+		return 0
+	}
+	if window := at.Sub(s.ReadySince) - warmUp; window >= shortestWindow {
+		return window
+	}
+	return 0
+}
+
+// SinceBad answers zero when there is no bad reading.
+func (s State) SinceBad(at time.Time) time.Duration {
+	if s.Interrupted(at) || s.LastBadReading.IsZero() {
+		return 0
+	}
+	return at.Sub(s.LastBadReading)
+}
+
 func Decide(state State, reading Reading, limits Limits) (State, Decision) {
 	switch {
 	case state.LastReading.IsZero():
@@ -135,18 +174,9 @@ func Decide(state State, reading Reading, limits Limits) (State, Decision) {
 	}
 	state.LastReading = reading.At
 
-	if !reading.Dependency.Available {
-		if state.DependencyMissingSince.IsZero() {
-			state.DependencyMissingSince = reading.At
-		}
-		if reading.At.Sub(state.DependencyMissingSince) >= limits.EvidenceWithin {
-			return state, Decision{Held, DependencyUnavailable, "A dependency of the application is not available, so the version is not to blame."}
-		}
-		return state, Decision{Observing, DependencyUnavailable, "A dependency of the application does not answer. Waiting for it."}
-	}
-	if !state.DependencyMissingSince.IsZero() || reading.Dependency.Since.After(state.WindowStart) {
-		state = startWindow(reading.At, reading)
-		return state, Decision{Observing, DependencyUnavailable, "A dependency of the application returned a moment ago. Measuring again from now."}
+	returned := !state.DependencyMissingSince.IsZero() || reading.Dependency.Since.After(state.WindowStart)
+	if !reading.Dependency.Available || returned {
+		return waitForDependency(state, reading, limits)
 	}
 
 	state.RestartsBefore = min(state.RestartsBefore, reading.Copies.Restarts)
@@ -164,6 +194,29 @@ func Decide(state State, reading Reading, limits Limits) (State, Decision) {
 	return judge(state, reading, limits, enough)
 }
 
+func waitForDependency(state State, reading Reading, limits Limits) (State, Decision) {
+	first := state.DependencyFirstMissing
+	if first.IsZero() {
+		first = reading.At
+	}
+	state.DependencyFirstMissing = first
+	if reading.At.Sub(first) >= patience*limits.EvidenceWithin {
+		return state, Decision{Held, DependencyUnavailable, "A dependency of the application stops and returns again and again, so the version cannot be measured."}
+	}
+	if reading.Dependency.Available {
+		state = startWindow(reading.At, reading)
+		state.DependencyFirstMissing = first
+		return state, Decision{Observing, DependencyUnavailable, "A dependency of the application returned a moment ago. Measuring again from now."}
+	}
+	if state.DependencyMissingSince.IsZero() {
+		state.DependencyMissingSince = reading.At
+	}
+	if reading.At.Sub(state.DependencyMissingSince) >= limits.EvidenceWithin {
+		return state, Decision{Held, DependencyUnavailable, "A dependency of the application is not available, so the version is not to blame."}
+	}
+	return state, Decision{Observing, DependencyUnavailable, "A dependency of the application does not answer. Waiting for it."}
+}
+
 func startWindow(at time.Time, reading Reading) State {
 	return State{WindowStart: at, LastReading: reading.At, LastEvidence: reading.At, RestartsBefore: reading.Copies.Restarts}
 }
@@ -175,8 +228,21 @@ func count(state State, reading Reading, limits Limits) (State, bool) {
 	state.LastEvidence = reading.At
 	enough := reading.Evidence.Requests >= limits.MinimumRequests
 	warm := reading.Copies.Ready && !state.ReadySince.IsZero() && reading.At.Sub(state.ReadySince) >= limits.WarmUp+shortestWindow
-	state.ErrorReadings = inARow(state.ErrorReadings, enough && reading.Evidence.Now.ErrorPercent > limits.ErrorPercent)
-	state.SlowReadings = inARow(state.SlowReadings, enough && warm && reading.Evidence.Now.Time95 > limits.Slow)
+	errors := enough && reading.Evidence.Now.ErrorPercent > limits.ErrorPercent
+	slow := enough && warm && !reading.Evidence.WithWarmUp && reading.Evidence.Now.Time95 > limits.Slow
+	suspicious := state.ErrorReadings > 0 || state.SlowReadings > 0
+	if (errors || slow || suspicious) && reading.At.Add(-reading.Evidence.Window).Before(state.LastBadReading) {
+		return state, enough // The same requests would confirm or forget the bad reading.
+	}
+	state.ErrorReadings = inARow(state.ErrorReadings, errors)
+	state.SlowReadings = inARow(state.SlowReadings, slow)
+	if enough {
+		state.Readings++
+	}
+	if errors || slow {
+		state.BadReadings++
+		state.LastBadReading = reading.At
+	}
 	return state, enough
 }
 
@@ -186,11 +252,11 @@ func blame(state State, evidence *Evidence, limits Limits) (Decision, bool) {
 	}
 	now, before := evidence.Now, evidence.Before
 	switch {
-	case state.ErrorReadings >= repetitions && before != nil && before.ErrorPercent > limits.ErrorPercent:
+	case state.ErrorReadings >= repetitions && before != nil && before.ErrorPercent > limits.ErrorPercent && now.ErrorPercent <= comparable*before.ErrorPercent:
 		return Decision{Held, ExistedBefore, fmt.Sprintf("%.1f%% of the answers are errors, but in the last approved version they were already %.1f%%.", now.ErrorPercent, before.ErrorPercent)}, true
 	case state.ErrorReadings >= repetitions:
 		return Decision{Rejected, TooManyErrors, join(fmt.Sprintf("%.1f%% of the answers are errors. The limit is %g%%.", now.ErrorPercent, limits.ErrorPercent), comparison(before, func(m Measurement) string { return fmt.Sprintf("%.1f%%", m.ErrorPercent) }))}, true
-	case state.SlowReadings >= repetitions && before != nil && before.Time95 > limits.Slow:
+	case state.SlowReadings >= repetitions && before != nil && before.Time95 > limits.Slow && now.Time95 <= comparable*before.Time95:
 		return Decision{Held, ExistedBefore, fmt.Sprintf("95%% of the requests take up to %s, but in the last approved version they already took %s.", round(now.Time95), round(before.Time95))}, true
 	case state.SlowReadings >= repetitions:
 		return Decision{Rejected, TooSlow, join(fmt.Sprintf("95%% of the requests take up to %s. The limit is %s.", round(now.Time95), limits.Slow), comparison(before, func(m Measurement) string { return round(m.Time95).String() }))}, true
@@ -208,15 +274,19 @@ func comparison(before *Measurement, describe func(Measurement) string) string {
 func waitForCopies(state State, reading Reading, limits Limits) (State, Decision) {
 	state.ReadySince = time.Time{}
 	state.LastEvidence = reading.At
-	if state.NotReadySince.IsZero() {
+	state.ImageMissing = state.ImageMissing || reading.Copies.ImageMissing
+	lastTryIsOld := reading.Copies.BackingOff && !reading.Copies.LastStart.IsZero() && reading.Copies.LastStart.Before(state.WindowStart)
+	if state.NotReadySince.IsZero() || lastTryIsOld {
 		state.NotReadySince = reading.At
 	}
 	late := reading.At.Sub(state.NotReadySince) >= limits.ReadyWithin
 	switch {
 	case late && reading.Copies.NoRoom:
 		return state, Decision{Held, NoRoom, join("The cluster has no room for the copies, so the version is not to blame.", reading.Copies.Detail)}
-	case late && reading.Copies.ImageNotDownloaded:
-		return state, Decision{Rejected, ImageNotDownloaded, join("The image was not downloaded.", reading.Copies.Detail)}
+	case late && state.ImageMissing:
+		return state, Decision{Rejected, ImageNotDownloaded, join("The image does not exist.", reading.Copies.Detail)}
+	case late && reading.Copies.ImagePending:
+		return state, Decision{Held, ImagePending, join("No copy started, and nothing says that the image does not exist, so the version is not to blame.", reading.Copies.Detail)}
 	case late:
 		return state, Decision{Rejected, CopiesNotReady, join(fmt.Sprintf("The copies were not ready in %s.", limits.ReadyWithin), reading.Copies.Detail)}
 	case reading.At.Sub(state.WindowStart) >= patience*limits.ReadyWithin:
@@ -226,7 +296,7 @@ func waitForCopies(state State, reading Reading, limits Limits) (State, Decision
 }
 
 func judge(state State, reading Reading, limits Limits, enough bool) (State, Decision) {
-	state.NotReadySince = time.Time{}
+	state.NotReadySince, state.ImageMissing = time.Time{}, false
 	if state.ReadySince.IsZero() {
 		state.ReadySince = reading.At
 	}
@@ -240,13 +310,25 @@ func judge(state State, reading Reading, limits Limits, enough bool) (State, Dec
 	evidence := reading.Evidence
 	suspicious := state.ErrorReadings > 0 || state.SlowReadings > 0
 	observed := reading.At.Sub(state.ReadySince)
+	if suspicious && reading.At.Sub(state.LastBadReading) >= limits.EvidenceWithin {
+		return state, Decision{Held, NotEnoughRequests, "After a bad reading, too few requests arrived to confirm it or to forget it."}
+	}
 	if observed < limits.ObserveFor || suspicious || (!enough && observed < limits.EvidenceWithin) {
 		return state, Decision{Observing, Measuring, fmt.Sprintf("%.0f requests measured.", evidence.Requests)}
 	}
 	if !enough {
 		return state, Decision{Held, NotEnoughRequests, fmt.Sprintf("Only %.0f requests arrived. At least %.0f are necessary.", evidence.Requests, limits.MinimumRequests)}
 	}
-	return state, Decision{Passed, Healthy, fmt.Sprintf("%.0f requests, %.1f%% errors, 95%% answered in %s.", evidence.Requests, evidence.Now.ErrorPercent, round(evidence.Now.Time95))}
+	if evidence.WholeErrorPercent > limits.ErrorPercent {
+		if observed < limits.EvidenceWithin {
+			return state, Decision{Observing, Measuring, fmt.Sprintf("%.0f requests measured. %.1f%% of all of them were errors.", evidence.Requests, evidence.WholeErrorPercent)}
+		}
+		return state, Decision{Held, Intermittent, fmt.Sprintf("%.1f%% of all the answers were errors, but they are too few and too far apart to blame the version.", evidence.WholeErrorPercent)}
+	}
+	if state.BadReadings > forgiven && state.BadReadings*4 > state.Readings {
+		return state, Decision{Held, Intermittent, fmt.Sprintf("The version fails and recovers: %d of %d readings were over the limits.", state.BadReadings, state.Readings)}
+	}
+	return state, Decision{Passed, Healthy, fmt.Sprintf("%.0f requests measured. In the last ones, %.1f%% were errors and 95%% took up to %s.", evidence.Requests, evidence.Now.ErrorPercent, round(evidence.Now.Time95))}
 }
 
 func inARow(count int, happened bool) int {

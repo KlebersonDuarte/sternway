@@ -27,9 +27,14 @@ func stateOf(check *v1alpha1.ReleaseCheck, now time.Time) verdict.State {
 		ReadySince:             timeOf(progress.ReadySince),
 		NotReadySince:          timeOf(progress.NotReadySince),
 		DependencyMissingSince: timeOf(progress.DependencyMissingSince),
+		DependencyFirstMissing: timeOf(progress.DependencyFirstMissing),
+		ImageMissing:           progress.ImageMissing,
 		RestartsBefore:         int(progress.RestartsBefore),
 		ErrorReadings:          int(progress.ErrorReadings),
 		SlowReadings:           int(progress.SlowReadings),
+		Readings:               int(progress.Readings),
+		BadReadings:            int(progress.BadReadings),
+		LastBadReading:         timeOf(progress.LastBadReading),
 	}
 }
 
@@ -41,9 +46,14 @@ func progressOf(state verdict.State) *v1alpha1.Progress {
 		ReadySince:             optionalTime(state.ReadySince),
 		NotReadySince:          optionalTime(state.NotReadySince),
 		DependencyMissingSince: optionalTime(state.DependencyMissingSince),
+		DependencyFirstMissing: optionalTime(state.DependencyFirstMissing),
+		ImageMissing:           state.ImageMissing,
 		RestartsBefore:         int32(state.RestartsBefore),
 		ErrorReadings:          int32(state.ErrorReadings),
 		SlowReadings:           int32(state.SlowReadings),
+		Readings:               int32(state.Readings),
+		BadReadings:            int32(state.BadReadings),
+		LastBadReading:         optionalTime(state.LastBadReading),
 	}
 }
 

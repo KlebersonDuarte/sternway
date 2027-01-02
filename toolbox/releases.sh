@@ -138,7 +138,7 @@ verify_returns() {
   slow=$(make_version slow)
   lost=$(make_version lost)
   stuck=$(make_version stuck)
-  missing="localhost/appointments-api:missing@sha256:$(printf '%064d' 0)"
+  missing="${good%%:*}:missing@sha256:$(printf '%064d' 0)"
   test_limits "readySeconds: 90"
 
   publish_version "$missing"
@@ -188,7 +188,9 @@ nothing_was_undone() {
   printf 'ok  Nothing was undone in Git\n'
 }
 
-check_again() { k -n appointments delete releasecheck "$(last_check .metadata.name)" >/dev/null; }
+check_again() { recheck appointments >/dev/null; }
+
+forget_check() { k -n appointments delete releasecheck "$(last_check .metadata.name)" >/dev/null; }
 
 has_copies() { [ "$(k -n "$1" get pods -l "app.kubernetes.io/name=$2" -o json | jq '[.items[] | select(.status.phase == "Running")] | length')" -eq "$3" ]; }
 
@@ -200,13 +202,14 @@ stays_held() {
 }
 
 verify_holds() {
-  local good good_version steady broken head started requests="" answers
+  local good good_version steady broken unreachable head started requests="" answers
   prepare_release_tests
 
   say "Preparing the versions"
   steady=$(make_version steady)
   broken=$(make_version broken)
-  test_limits "observeSeconds: 60, evidenceSeconds: 90"
+  unreachable="localhost/appointments-api:unreachable@sha256:$(printf '%064d' 0)"
+  test_limits "observeSeconds: 60, evidenceSeconds: 90, readySeconds: 120"
 
   set_in_git appointments-database '$ a replicas: 0'
   check 90 "The database stops" has_copies appointments appointments-database 0
@@ -234,6 +237,10 @@ verify_holds() {
   set_in_git appointments-traffic '/^replicas: /d'
   check 120 "The requests return" has_copies observation appointments-traffic 1
 
+  publish_version "$unreachable"
+  head=$(git_head)
+  stays_held unreachable ImagePending "When the registry does not answer, a person decides" "$head"
+
   publish_version "$good"
   head=$(git_head)
   check 180 "A good version is being measured" verdict_is "$good_version" Observing Measuring
@@ -244,7 +251,7 @@ verify_holds() {
   [ "$(last_check .status.progress.windowStart)" = "$started" ] || fail "the check started again with the controller."
   check 300 "The check that changed controllers is approved" verdict_is "$good_version" Passed Healthy
 
-  check_again
+  forget_check
   check 180 "The same version is being measured again" verdict_is "$good_version" Observing Measuring
   started=$(last_check .status.progress.windowStart)
   docker exec "$node" pkill -STOP -x postgres

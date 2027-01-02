@@ -18,10 +18,13 @@ import (
 
 const (
 	refusedWithin   = 3 * time.Minute
-	exchangeWithin  = 5 * time.Minute
 	shortestRetry   = 5 * time.Second
 	longestRetry    = time.Minute
 	returnedVerdict = v1alpha1.Verdict(verdict.RolledBack)
+
+	anotherVersionFirst = "Another version arrived first."
+	turnedOff           = "The automatic return was turned off before its commit was confirmed."
+	notConfirmed        = "Git did not answer, so the commit of the return was not confirmed."
 )
 
 func decideReturn(policy *v1alpha1.ReleasePolicy, checks []v1alpha1.ReleaseCheck, decision verdict.Decision, now time.Time) (verdict.Decision, *v1alpha1.Rollback) {
@@ -94,15 +97,38 @@ func returnOf(previous *v1alpha1.ReleaseCheck, image string) string {
 	return previous.Name
 }
 
-// cameBack is true when a version that was undone is still running long after the commit: someone published it again.
-func cameBack(check *v1alpha1.ReleaseCheck, now time.Time) bool {
-	return check.Status.Verdict == returnedVerdict && now.Sub(check.Status.Rollback.FinishedAt.Time) >= exchangeWithin
+// mustCheckAgain decides about a version that continues in the cluster after the end of its check.
+// A superseded one is only there when the application returned or when the next check was never created.
+func (r *Releases) mustCheckAgain(ctx context.Context, policy *v1alpha1.ReleasePolicy, check *v1alpha1.ReleaseCheck) bool {
+	status := check.Status
+	switch {
+	case check.Open() || check.Returning():
+		return false
+	case status.Verdict == v1alpha1.Verdict(verdict.Held):
+		return check.Annotations[recheckAnnotation] != ""
+	case status.Verdict == v1alpha1.Verdict(verdict.Superseded):
+		return true
+	}
+	return status.Rollback != nil && r.gitAsksFor(ctx, policy, check)
+}
+
+// gitAsksFor separates a version that someone published again from a cluster that is late to receive the return.
+func (r *Releases) gitAsksFor(ctx context.Context, policy *v1alpha1.ReleasePolicy, check *v1alpha1.ReleaseCheck) bool {
+	if policy.Spec.Rollback == nil {
+		return false
+	}
+	image, err := r.Git.Image(ctx, policy.Spec.Rollback.File)
+	if err != nil {
+		log.FromContext(ctx).Info("the version in Git was not read", "check", check.Name, "reason", err.Error())
+		return false
+	}
+	return image == check.Spec.Image
 }
 
 func (r *Releases) goBack(ctx context.Context, policy *v1alpha1.ReleasePolicy, check *v1alpha1.ReleaseCheck, now time.Time) (ctrl.Result, error) {
 	rollback := check.Status.Rollback
 	if policy.Spec.Rollback == nil {
-		return ctrl.Result{RequeueAfter: betweenVisits}, r.finishReturn(ctx, check, "", "The automatic return was turned off.", now)
+		return ctrl.Result{RequeueAfter: betweenVisits}, r.finishReturn(ctx, check, "", turnedOff, now)
 	}
 	commit, err := r.Git.Return(ctx, gitops.Return{
 		File:        policy.Spec.Rollback.File,
@@ -113,20 +139,24 @@ func (r *Releases) goBack(ctx context.Context, policy *v1alpha1.ReleasePolicy, c
 		Check:       identifierOf(check),
 	})
 	waited := now.Sub(rollback.Since.Time)
+	refusedBefore := rollback.RefusedSince
+	if !errors.Is(err, gitops.ErrRefused) {
+		rollback.RefusedSince = nil
+	} else if refusedBefore == nil {
+		rollback.RefusedSince = optionalTime(now)
+	}
 	switch {
 	case err == nil:
 		return ctrl.Result{RequeueAfter: betweenVisits}, r.finishReturn(ctx, check, commit, "", now)
 	case errors.Is(err, gitops.ErrOtherVersion):
 		return ctrl.Result{RequeueAfter: betweenVisits}, r.finishReturn(ctx, check, "", "Git already asks for another version.", now)
-	case errors.Is(err, gitops.ErrRefused) && waited >= refusedWithin:
-		rollback.FinishedAt = optionalTime(now)
-		rollback.Problem = err.Error()
-		return ctrl.Result{RequeueAfter: betweenVisits}, r.record(ctx, check, verdict.Decision{
-			Verdict: verdict.Held, Reason: verdict.ReturnRefused, Message: fmt.Sprintf("%s The return was not made: %s.", check.Status.Message, err),
-		}, now)
+	case errors.Is(err, gitops.ErrIrreversible):
+		return ctrl.Result{RequeueAfter: betweenVisits}, r.holdReturn(ctx, check, verdict.ChangesDatabase, err, now)
+	case errors.Is(err, gitops.ErrRefused) && now.Sub(rollback.RefusedSince.Time) >= refusedWithin:
+		return ctrl.Result{RequeueAfter: betweenVisits}, r.holdReturn(ctx, check, verdict.ReturnRefused, err, now)
 	}
 	log.FromContext(ctx).Info("the return will be tried again", "check", check.Name, "reason", err.Error())
-	if rollback.Problem != err.Error() {
+	if rollback.Problem != err.Error() || !rollback.RefusedSince.Equal(refusedBefore) {
 		rollback.Problem = err.Error()
 		if err := r.Status().Update(ctx, check); err != nil {
 			return ctrl.Result{}, err
@@ -135,20 +165,51 @@ func (r *Releases) goBack(ctx context.Context, policy *v1alpha1.ReleasePolicy, c
 	return ctrl.Result{RequeueAfter: min(max(waited, shortestRetry), longestRetry)}, nil
 }
 
+func (r *Releases) holdReturn(ctx context.Context, check *v1alpha1.ReleaseCheck, reason verdict.Reason, cause error, now time.Time) error {
+	check.Status.Rollback.FinishedAt = optionalTime(now)
+	check.Status.Rollback.Problem = cause.Error()
+	return r.record(ctx, check, verdict.Decision{
+		Verdict: verdict.Held, Reason: reason, Message: fmt.Sprintf("%s The return was not made: %s.", check.Status.Message, cause),
+	}, now)
+}
+
 // stopReturning runs when the cluster already has another version, which may be the result of a commit that was not recorded.
 func (r *Releases) stopReturning(ctx context.Context, policy *v1alpha1.ReleasePolicy, check *v1alpha1.ReleaseCheck, now time.Time) error {
 	if check == nil || !check.Returning() {
 		return nil
 	}
-	commit := ""
-	if policy.Spec.Rollback != nil {
-		found, err := r.Git.Find(ctx, policy.Spec.Rollback.File, identifierOf(check))
-		if err != nil {
-			log.FromContext(ctx).Info("the commit of the return was not searched", "check", check.Name, "reason", err.Error())
-		}
-		commit = found
+	commit, problem := r.searchReturn(ctx, policy, check)
+	return r.finishReturn(ctx, check, commit, problem, now)
+}
+
+func (r *Releases) searchReturn(ctx context.Context, policy *v1alpha1.ReleasePolicy, check *v1alpha1.ReleaseCheck) (commit, problem string) {
+	if policy.Spec.Rollback == nil {
+		return "", turnedOff
 	}
-	return r.finishReturn(ctx, check, commit, "Another version arrived first.", now)
+	commit, err := r.Git.Find(ctx, policy.Spec.Rollback.File, identifierOf(check))
+	if err != nil {
+		log.FromContext(ctx).Info("the commit of the return was not searched", "check", check.Name, "reason", err.Error())
+		return "", notConfirmed
+	}
+	return commit, anotherVersionFirst
+}
+
+// confirmReturns searches again for the commits that could not be searched when the next version arrived.
+func (r *Releases) confirmReturns(ctx context.Context, policy *v1alpha1.ReleasePolicy, checks []v1alpha1.ReleaseCheck, now time.Time) error {
+	for i := range checks {
+		check := &checks[i]
+		if check.Status.Rollback == nil || check.Status.Rollback.Problem != notConfirmed {
+			continue
+		}
+		commit, problem := r.searchReturn(ctx, policy, check)
+		if problem == notConfirmed {
+			return nil
+		}
+		if err := r.finishReturn(ctx, check, commit, problem, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *Releases) finishReturn(ctx context.Context, check *v1alpha1.ReleaseCheck, commit, problem string, now time.Time) error {

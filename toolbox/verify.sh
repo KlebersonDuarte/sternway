@@ -140,6 +140,32 @@ robot_writes_only_versions() {
     [ "$(robot_answer -X DELETE "$gitea_api/repos/$repository/branch_protections/main")" = 403 ]
 }
 
+remove_test_branch() {
+  local pull
+  for pull in $(gitea_curl "$gitea_api/repos/$repository/pulls?state=open" | jq '.[] | select(.head.ref == "robot-test") | .number'); do
+    gitea_curl -X PATCH -H 'Content-Type: application/json' -d '{"state":"closed"}' "$gitea_api/repos/$repository/pulls/$pull" >/dev/null
+  done
+  gitea_curl -X DELETE "$gitea_api/repos/$repository/branches/robot-test" >/dev/null 2>&1 || true
+}
+
+pull_can_be_merged() { [ "$(gitea_curl "$1" | jq .mergeable)" = true ]; }
+
+robot_cannot_merge() {
+  local pulls="$gitea_api/repos/$repository/pulls" number answer file="$gitea_api/repos/$repository/contents/charts/robot-test.yaml"
+  remove_test_branch
+  [ "$(robot_answer -d '{"branch":"main","new_branch":"robot-test","message":"test","content":"eA=="}' "$file")" = 201 ] &&
+    [ "$(robot_answer -d '{"title":"test","head":"robot-test","base":"main"}' "$pulls")" = 201 ] || return 1
+  number=$(gitea_curl "$pulls?state=open" | jq '.[] | select(.head.ref == "robot-test") | .number')
+  for _ in $(seq 20); do
+    ! pull_can_be_merged "$pulls/$number" || break
+    sleep 1
+  done
+  pull_can_be_merged "$pulls/$number" || return 1
+  answer=$(robot_answer -d '{"Do":"merge"}' "$pulls/$number/merge")
+  remove_test_branch
+  [ "$answer" = 405 ] && ! gitea_curl "$file?ref=main" >/dev/null 2>&1
+}
+
 policy_is_refused() {
   ! k apply --dry-run=server -f - >/dev/null 2>&1 <<POLICY
 {"apiVersion":"sternway.internal/v1alpha1","kind":"ReleasePolicy","metadata":{"name":"wrong","namespace":"appointments"},"spec":{"deployment":"appointments",$1}}
@@ -184,6 +210,7 @@ verify() {
 
   check 30 "The controller has only its permissions" controller_has_only_its_permissions
   check 30 "In Git, the controller writes only in environments" robot_writes_only_versions
+  check 60 "The controller cannot merge a change of the platform" robot_cannot_merge
   check 30 "A policy with wrong limits is refused" wrong_policies_are_refused
   check 60 "The running version has a check" running_version_has_a_check
   check 60 "The verdicts reach Prometheus" verdicts_are_measured
