@@ -341,6 +341,18 @@ func TestTheComparisonIsWithTheLastApprovedVersion(t *testing.T) {
 	}
 }
 
+func TestTheLastBadReadingReachesPrometheus(t *testing.T) {
+	w := newWorld(t)
+	w.numbers.errorPercent = 38
+	w.reconcile()
+	w.now = w.now.Add(betweenReadings)
+	w.restart()
+	w.reconcile()
+	if questions := w.numbers.questions; questions[0].SinceBad != 0 || questions[1].SinceBad != betweenReadings || questions[1].Enough != 50 {
+		t.Fatalf("%+v", questions)
+	}
+}
+
 func TestStoppedPrometheusIsHeld(t *testing.T) {
 	w := newWorld(t)
 	w.numbers.err = errors.New("connection refused")

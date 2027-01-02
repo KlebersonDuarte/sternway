@@ -324,6 +324,18 @@ func TestTheSameBadRequestsNeverCountTwice(t *testing.T) {
 	}
 }
 
+func TestACleanReadingWithTheSameRequestsDoesNotForget(t *testing.T) {
+	bad := at(with(errorPercent(10), measuredIn(interval)), interval)
+	sameRequests := at(with(measuredIn(2*interval)), 2*interval)
+	if decision, _ := run(t, []Reading{bad, sameRequests, at(with(errorPercent(10), measuredIn(interval)), 3*interval)}); decision.Reason != TooManyErrors {
+		t.Fatalf("got %s %s", decision.Verdict, decision.Reason)
+	}
+	otherRequests := at(with(measuredIn(interval)), 2*interval)
+	if decision, _ := run(t, []Reading{bad, otherRequests, at(with(errorPercent(10), measuredIn(interval)), 3*interval)}); decision.Verdict != Observing {
+		t.Fatalf("got %s %s", decision.Verdict, decision.Reason)
+	}
+}
+
 func TestMessagesCarryTheNumbers(t *testing.T) {
 	decision, _ := run(t, repeat(with(errorPercent(38.04)), 5))
 	if !strings.Contains(decision.Message, "38.0%") || !strings.Contains(decision.Message, "limit is 5%") {

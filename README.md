@@ -81,7 +81,7 @@ flowchart LR
 | Verdict | When, with the default limits |
 |---|---|
 | `Passed` | 2 minutes ready, with 50 requests or more and no reason to reject |
-| `Rejected` | Two readings in a row with more than 5% of errors, or with 95% of the requests above 500 ms. Also when a copy restarts twice or is not ready in 3 minutes |
+| `Rejected` | Two readings in a row, of different requests, with more than 5% of errors, or with 95% of the requests above 500 ms. Also when a copy restarts twice or is not ready in 3 minutes |
 | `Held` | It cannot be blamed or there is no evidence: the database is down, Prometheus does not answer, few requests arrived, the cluster has no room, the registry does not answer, it fails and recovers, or the last approved version already had a problem of the same size |
 | `RolledBack` | It was rejected, and the commit that undoes it is in Git |
 | `Superseded` | A newer version arrived first |

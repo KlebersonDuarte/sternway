@@ -43,6 +43,7 @@ type Question struct {
 	SinceStart  time.Duration
 	SinceLast   time.Duration
 	SinceWarm   time.Duration
+	SinceBad    time.Duration
 	Enough      float64
 	Approved    *Version
 	ApprovedEnd time.Time
@@ -85,6 +86,13 @@ func (p *Prometheus) Read(ctx context.Context, question Question) (*verdict.Evid
 		return nil, err
 	}
 	evidence := &verdict.Evidence{Requests: requests, Now: *recent, Window: window, WithWarmUp: window > question.SinceWarm && window != question.SinceLast}
+	if window > question.SinceLast {
+		whole, err := p.errorPercent(ctx, question.Names, selector, max(window, question.SinceWarm), now)
+		if err != nil || whole == nil {
+			return nil, err
+		}
+		evidence.WholeErrorPercent = *whole
+	}
 	if question.Approved != nil {
 		if evidence.Before, err = p.before(ctx, question); err != nil {
 			return nil, err
@@ -107,14 +115,21 @@ func (p *Prometheus) noRequests(ctx context.Context, question Question, selector
 
 // window is the shortest one with enough requests, because one error in three is not a percentage.
 func (p *Prometheus) window(ctx context.Context, question Question, selector string) (time.Duration, error) {
-	enough := min(question.Enough, enoughToTell)
-	for _, window := range question.windows() {
+	windows := question.windows()
+	counted := make([]float64, len(windows))
+	for i, window := range windows {
 		requests, err := p.count(ctx, question.Names, selector, window, time.Time{})
 		if err != nil {
 			return 0, err
 		}
-		if requests >= enough {
+		if requests >= enoughToTell {
 			return window, nil
+		}
+		counted[i] = requests
+	}
+	for i, requests := range counted {
+		if requests >= question.Enough {
+			return windows[i], nil
 		}
 	}
 	return question.SinceStart, nil
@@ -125,8 +140,10 @@ func (q Question) windows() []time.Duration {
 	for window := q.SinceLast; window > 0 && window < q.SinceStart; window *= 2 {
 		windows = append(windows, window)
 	}
-	if q.SinceWarm > q.SinceLast {
-		windows = append(windows, q.SinceWarm)
+	for _, window := range []time.Duration{q.SinceWarm, q.SinceBad} {
+		if window > q.SinceLast {
+			windows = append(windows, window)
+		}
 	}
 	slices.Sort(windows)
 	return slices.Compact(windows)
@@ -159,9 +176,7 @@ func (p *Prometheus) count(ctx context.Context, names Names, selector string, wi
 }
 
 func (p *Prometheus) measure(ctx context.Context, names Names, selector string, window time.Duration, at time.Time) (*verdict.Measurement, error) {
-	errorPercent, err := p.query(ctx, fmt.Sprintf(
-		`100 * (sum(increase(%[1]s{%[2]s, %[3]s=~"5.."}[%[4]s])) or vector(0)) / sum(increase(%[1]s{%[2]s, %[3]s!=""}[%[4]s]))`,
-		names.Requests, selector, names.StatusLabel, seconds(window)), at)
+	errorPercent, err := p.errorPercent(ctx, names, selector, window, at)
 	if err != nil || errorPercent == nil {
 		return nil, err
 	}
@@ -170,6 +185,12 @@ func (p *Prometheus) measure(ctx context.Context, names Names, selector string, 
 		return nil, err
 	}
 	return &verdict.Measurement{ErrorPercent: *errorPercent, Time95: time.Duration(*time95 * float64(time.Second))}, nil
+}
+
+func (p *Prometheus) errorPercent(ctx context.Context, names Names, selector string, window time.Duration, at time.Time) (*float64, error) {
+	return p.query(ctx, fmt.Sprintf(
+		`100 * (sum(increase(%[1]s{%[2]s, %[3]s=~"5.."}[%[4]s])) or vector(0)) / sum(increase(%[1]s{%[2]s, %[3]s!=""}[%[4]s]))`,
+		names.Requests, selector, names.StatusLabel, seconds(window)), at)
 }
 
 func (p *Prometheus) query(ctx context.Context, expression string, at time.Time) (*float64, error) {

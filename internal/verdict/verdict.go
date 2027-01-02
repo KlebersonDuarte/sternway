@@ -75,6 +75,8 @@ type Evidence struct {
 	Window time.Duration
 	// WithWarmUp is true when few recent requests made Now include the first ones, which are slower.
 	WithWarmUp bool
+	// WholeErrorPercent goes back to the warm-up, and is only measured when few requests made Window longer.
+	WholeErrorPercent float64
 }
 
 type Copies struct {
@@ -155,6 +157,14 @@ func (s State) SinceWarm(at time.Time, warmUp time.Duration) time.Duration {
 	return 0
 }
 
+// SinceBad answers zero when there is no bad reading.
+func (s State) SinceBad(at time.Time) time.Duration {
+	if s.Interrupted(at) || s.LastBadReading.IsZero() {
+		return 0
+	}
+	return at.Sub(s.LastBadReading)
+}
+
 func Decide(state State, reading Reading, limits Limits) (State, Decision) {
 	switch {
 	case state.LastReading.IsZero():
@@ -220,8 +230,9 @@ func count(state State, reading Reading, limits Limits) (State, bool) {
 	warm := reading.Copies.Ready && !state.ReadySince.IsZero() && reading.At.Sub(state.ReadySince) >= limits.WarmUp+shortestWindow
 	errors := enough && reading.Evidence.Now.ErrorPercent > limits.ErrorPercent
 	slow := enough && warm && !reading.Evidence.WithWarmUp && reading.Evidence.Now.Time95 > limits.Slow
-	if (errors || slow) && reading.At.Add(-reading.Evidence.Window).Before(state.LastBadReading) {
-		return state, enough // The same bad requests would count twice.
+	suspicious := state.ErrorReadings > 0 || state.SlowReadings > 0
+	if (errors || slow || suspicious) && reading.At.Add(-reading.Evidence.Window).Before(state.LastBadReading) {
+		return state, enough // The same requests would confirm or forget the bad reading.
 	}
 	state.ErrorReadings = inARow(state.ErrorReadings, errors)
 	state.SlowReadings = inARow(state.SlowReadings, slow)
@@ -307,6 +318,12 @@ func judge(state State, reading Reading, limits Limits, enough bool) (State, Dec
 	}
 	if !enough {
 		return state, Decision{Held, NotEnoughRequests, fmt.Sprintf("Only %.0f requests arrived. At least %.0f are necessary.", evidence.Requests, limits.MinimumRequests)}
+	}
+	if evidence.WholeErrorPercent > limits.ErrorPercent {
+		if observed < limits.EvidenceWithin {
+			return state, Decision{Observing, Measuring, fmt.Sprintf("%.0f requests measured. %.1f%% of all of them were errors.", evidence.Requests, evidence.WholeErrorPercent)}
+		}
+		return state, Decision{Held, Intermittent, fmt.Sprintf("%.1f%% of all the answers were errors, but they are too few and too far apart to blame the version.", evidence.WholeErrorPercent)}
 	}
 	if state.BadReadings > forgiven && state.BadReadings*4 > state.Readings {
 		return state, Decision{Held, Intermittent, fmt.Sprintf("The version fails and recovers: %d of %d readings were over the limits.", state.BadReadings, state.Readings)}

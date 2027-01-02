@@ -130,8 +130,8 @@ func TestFewRecentRequestsAreJudgedInALongerWindow(t *testing.T) {
 				t.Fatalf("%+v %v", evidence, err)
 			}
 			for _, query := range seen {
-				if strings.HasPrefix(query, " 100 *") && strings.Count(query, test.window) != 2 {
-					t.Fatalf("the errors were measured in another window: %s", query)
+				if strings.HasPrefix(query, " histogram") && !strings.Contains(query, test.window) {
+					t.Fatalf("the numbers are from another window: %s", query)
 				}
 			}
 		})
